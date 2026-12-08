@@ -407,6 +407,21 @@ apply_hdr(){
 	HDR_APPLIED=1
 }
 
+apply_system(){
+	# Qualcomm's own driver (no VK_EXT_image_drm_format_modifier) on Wayland: every image of a dma-buf
+	# swapchain is a gralloc buffer imported through VK_ANDROID_external_memory_android_hardware_buffer
+	# and handed to the compositor with banner_ahb_v1, instead of Mesa's legacy DRM_FORMAT_MOD_INVALID
+	# dma-buf nobody can read. Only drivers without modifiers take it (Turnip is unchanged). The diff's
+	# context is the HDR-patched tree, so it only applies after apply_hdr. BANNER_NO_SYSTEM_PATCH=1 builds
+	# without it.
+	if [ "${BANNER_NO_SYSTEM_PATCH:-0}" = 1 ] || [ "${HDR_APPLIED:-0}" != 1 ]; then
+		log "system-driver patch: skipped (needs the HDR-patched pipetto-ahb tree)"; return 0
+	fi
+	log "applying banner/system/banner_wayland_system.patch (gralloc swapchains for drivers without modifiers)"
+	git -C "$mesa" apply --whitespace=nowarn "$repo/banner/system/banner_wayland_system.patch" || die "banner_wayland_system.patch did not apply"
+	SYSTEM_APPLIED=1
+}
+
 configure_build(){
 	cd "$mesa"
 	command -v glslangValidator >/dev/null || die "glslangValidator missing"
@@ -609,6 +624,10 @@ package_check(){
 		grep -q "wp_image_description_creator_params_v1" "$so" || fail "parametric image descriptions missing (Wayland HDR patch not in)"
 		log "Wayland HDR (wp_color_manager_v1 + VK_EXT_hdr_metadata): in"
 	fi
+	if [ "${SYSTEM_APPLIED:-0}" = 1 ]; then
+		grep -q "imported as AHardwareBuffers" "$so" || fail "gralloc swapchains for drivers without modifiers missing (system patch not in)"
+		log "gralloc swapchains for drivers without DRM format modifiers (Qualcomm's own driver): in"
+	fi
 	echo "$dyn" > "$out/dynamic.txt"
 	grep -E ' UND ' <<< "$syms" | awk '{print $NF}' | sort > "$out/undefined.txt"
 
@@ -632,6 +651,7 @@ if [ "$SOURCE" = pipetto ]; then
 	fetch_pipetto
 	apply_ahb
 	apply_hdr
+	apply_system
 else
 	build_spirv_tools
 	build_adrenotools

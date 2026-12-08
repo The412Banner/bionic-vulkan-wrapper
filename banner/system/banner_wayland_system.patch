@@ -1,0 +1,262 @@
+diff --git a/src/vulkan/wsi/wsi_common_wayland.c b/src/vulkan/wsi/wsi_common_wayland.c
+index 0c349d7..87b91f2 100644
+--- a/src/vulkan/wsi/wsi_common_wayland.c
++++ b/src/vulkan/wsi/wsi_common_wayland.c
+@@ -705,6 +705,241 @@ static VkResult banner_ahb_create_mem(const struct wsi_swapchain *chain,
+                                       const struct wsi_image_info *info,
+                                       struct wsi_image *image);
+ 
++/* ---- Bannerlator: gralloc swapchains for a driver without DRM format modifiers (Qualcomm's own).
++ *
++ * Without VK_EXT_image_drm_format_modifier the swapchain falls back to Mesa's legacy dma-buf images
++ * (DRM_FORMAT_MOD_INVALID): a layout nobody outside the driver can read, so Bannerlator's compositor
++ * showed nothing. Such a driver is an Android driver, though, and imports gralloc buffers natively
++ * (VK_ANDROID_external_memory_android_hardware_buffer) with whatever layout gralloc gave them, UBWC
++ * included. So every image of a Wayland dma-buf chain is a gralloc buffer imported that way, its
++ * dma-buf still goes out through zwp_linux_dmabuf_v1 (with the modifier read from the QTI handle, or
++ * INVALID when unreadable), and the AHardwareBuffer itself goes to the compositor with
++ * banner_ahb_v1.attach, as on the modifier path: the compositor puts it on a display layer or
++ * imports it through the same extension on its side. This runs whatever the compositor's zero-copy
++ * mode is (only gralloc buffers can be shown at all here); the mode still only decides the extra
++ * images and the live rebuild. The UBWC request (VENDOR_0) is only made when gralloc is QTI's (a plain
++ * buffer's handle reads as one); other grallocs get plain, then CPU-linear, buffers.
++ * BGRA chains use HAL_PIXEL_FORMAT_BGRA_8888 (5), which QTI gralloc and
++ * the Qualcomm driver both take (the X11 path of this tree uses it too). BANNER_WSI_AHB=0 turns it off;
++ * BANNER_WSI_AHB_LINEAR=1 skips the UBWC request. One line per swapchain. */
++#define BANNER_AHB_FORMAT_B8G8R8A8_UNORM_HAL 5u
++
++static uint32_t
++banner_sys_format_for(VkFormat format)
++{
++   uint32_t f = banner_ahb_format_for(format);
++   if (f)
++      return f;
++   if (format == VK_FORMAT_B8G8R8A8_UNORM || format == VK_FORMAT_B8G8R8A8_SRGB)
++      return BANNER_AHB_FORMAT_B8G8R8A8_UNORM_HAL;
++   return 0;
++}
++
++static AHardwareBuffer *
++banner_sys_alloc(const struct wsi_wl_swapchain *chain, int req, uint32_t *stride, uint64_t *mod)
++{
++   struct banner_ahb_desc d = {
++      .width = chain->extent.width, .height = chain->extent.height, .layers = 1,
++      .format = chain->banner.ahb_format,
++      .usage = BANNER_AHB_USAGE_GPU_SAMPLED_IMAGE | BANNER_AHB_USAGE_GPU_FRAMEBUFFER |
++               BANNER_AHB_USAGE_COMPOSER_OVERLAY |
++               (req == BANNER_AHB_REQ_UBWC ? BANNER_AHB_USAGE_VENDOR_0 : 0) |
++               (req == BANNER_AHB_REQ_CPU ? BANNER_AHB_USAGE_CPU_READ_RARELY : 0),
++   };
++   AHardwareBuffer *ahb = NULL;
++   if (banner_nw.allocate(&d, &ahb) != 0 || !ahb) {
++      mesa_logw("banner-ahb: AHardwareBuffer_allocate %ux%u (format %u, %s request) failed", d.width, d.height,
++                d.format, banner_ahb_req_name[req]);
++      return NULL;
++   }
++   const struct banner_native_handle *h = banner_nw.getNativeHandle(ahb);
++   if (!h || h->numFds < 1) {
++      banner_nw.release(ahb);
++      return NULL;
++   }
++   struct banner_ahb_desc got;
++   banner_nw.describe(ahb, &got);
++   uint64_t m = DRM_FORMAT_MOD_INVALID;
++   if (!banner_ahb_sniff_modifier(h, &m))
++      m = req == BANNER_AHB_REQ_CPU ? DRM_FORMAT_MOD_LINEAR : DRM_FORMAT_MOD_INVALID;
++   *stride = got.stride;
++   *mod = m;
++   return ahb;
++}
++
++static VkResult
++banner_sys_create_mem(const struct wsi_swapchain *wsi_chain,
++                      const struct wsi_image_info *info,
++                      struct wsi_image *image)
++{
++   struct wsi_wl_swapchain *chain = (struct wsi_wl_swapchain *)wsi_chain;
++   struct wsi_wl_image *wl_image = wl_container_of(image, wl_image, base);
++   const struct wsi_device *wsi = wsi_chain->wsi;
++   AHardwareBuffer *ahb = chain->banner.probe;
++   uint32_t stride = chain->banner.stride;
++   uint64_t mod = chain->banner.modifier;
++
++   chain->banner.probe = NULL;
++   if (!ahb)
++      ahb = banner_sys_alloc(chain, chain->banner.req, &stride, &mod);
++   if (!ahb)
++      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++   if (stride != chain->banner.stride || mod != chain->banner.modifier) {
++      mesa_logw("banner-ahb: gralloc changed its layout between buffers (stride %u -> %u)", chain->banner.stride, stride);
++      banner_nw.release(ahb);
++      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++   }
++   VkAndroidHardwareBufferFormatPropertiesANDROID fmt_props = {
++      .sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_FORMAT_PROPERTIES_ANDROID,
++   };
++   VkAndroidHardwareBufferPropertiesANDROID props = {
++      .sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID,
++      .pNext = &fmt_props,
++   };
++   VkResult result = wsi->GetAndroidHardwareBufferPropertiesANDROID(wsi_chain->device, ahb, &props);
++   if (result != VK_SUCCESS) {
++      mesa_logw("banner-ahb: vkGetAndroidHardwareBufferPropertiesANDROID failed (%d)", result);
++      banner_nw.release(ahb);
++      return result;
++   }
++   VkMemoryRequirements reqs;
++   wsi->GetImageMemoryRequirements(wsi_chain->device, image->image, &reqs);
++   uint32_t type_bits = props.memoryTypeBits & reqs.memoryTypeBits;
++   if (!type_bits)
++      type_bits = props.memoryTypeBits;
++   const VkMemoryDedicatedAllocateInfo dedicated = {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
++      .image = image->image,
++   };
++   const VkImportAndroidHardwareBufferInfoANDROID import_info = {
++      .sType = VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID,
++      .pNext = &dedicated,
++      .buffer = ahb,
++   };
++   const VkMemoryAllocateInfo alloc_info = {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
++      .pNext = &import_info,
++      .allocationSize = props.allocationSize,
++      .memoryTypeIndex = wsi_select_memory_type(wsi, 0 /* req */, 0 /* deny */, type_bits),
++   };
++   result = wsi->AllocateMemory(wsi_chain->device, &alloc_info, &wsi_chain->alloc, &image->memory);
++   if (result != VK_SUCCESS) {
++      mesa_logw("banner-ahb: importing the gralloc buffer as an AHardwareBuffer failed (%d)", result);
++      banner_nw.release(ahb);
++      return result;
++   }
++   const struct banner_native_handle *h = banner_nw.getNativeHandle(ahb);
++   image->dma_buf_fd = os_dupfd_cloexec(h->data[0]);
++   image->num_planes = 1;
++   image->drm_modifier = mod;
++   image->offsets[0] = 0;
++   image->row_pitches[0] = stride * vk_format_get_blocksize(chain->vk_format);
++   image->sizes[0] = image->row_pitches[0] * chain->extent.height;
++   wl_image->banner_ahb = ahb;
++   wl_image->banner_stride = stride;
++   return VK_SUCCESS;
++}
++
++static void
++banner_sys_setup_chain(struct wsi_wl_swapchain *chain)
++{
++   struct wsi_wl_display *display = chain->wsi_wl_surface->display;
++   const struct wsi_device *wsi = chain->base.wsi;
++   struct wsi_image_info *info = &chain->base.image_info;
++   static bool no_ahb_said;
++
++   if (!display->banner_ahb || banner_ahb_env_disabled())
++      return;
++   if (chain->buffer_type != WSI_WL_BUFFER_NATIVE || chain->base.blit.type != WSI_SWAPCHAIN_NO_BLIT ||
++       info->explicit_sync)
++      return;
++   if (!wsi->GetAndroidHardwareBufferPropertiesANDROID) {
++      if (!no_ahb_said) {
++         no_ahb_said = true;
++         mesa_logw("banner-ahb: the driver has neither DRM format modifiers nor AHardwareBuffer import: "
++                   "standard buffers, which the compositor may not be able to show");
++      }
++      return;
++   }
++   chain->banner.ahb_format = banner_sys_format_for(chain->vk_format);
++   if (!chain->banner.ahb_format) {
++      mesa_logw("banner-ahb: swapchain format %d has no gralloc equivalent: standard buffers, which the "
++                "compositor cannot show on this driver", chain->vk_format);
++      return;
++   }
++   if (!banner_ahb_load())
++      return;
++
++   const char *lin = getenv("BANNER_WSI_AHB_LINEAR");
++   const bool force_linear = lin && lin[0] == '1';
++   const bool storage = (info->create.usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0; /* no UAV writes into UBWC */
++   /* VENDOR_0 means UBWC only to QTI gralloc: ask for it only when a plain buffer's handle is QTI's. */
++   bool qti = false;
++   if (!force_linear && !storage) {
++      uint32_t st;
++      uint64_t m;
++      AHardwareBuffer *p = banner_sys_alloc(chain, BANNER_AHB_REQ_PLAIN, &st, &m);
++      if (p) {
++         qti = banner_ahb_sniff_modifier(banner_nw.getNativeHandle(p), &m);
++         banner_nw.release(p);
++      }
++   }
++   int order[BANNER_AHB_REQ_COUNT], n = 0;
++   if (qti)
++      order[n++] = BANNER_AHB_REQ_UBWC;
++   if (!force_linear && !storage)
++      order[n++] = BANNER_AHB_REQ_PLAIN;
++   order[n++] = BANNER_AHB_REQ_CPU;
++
++   const VkExternalMemoryHandleTypeFlags saved_handles = info->ext_mem.handleTypes;
++   info->ext_mem.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
++   for (int i = 0; i < n; i++) {
++      const int req = order[i];
++      uint32_t stride = 0;
++      uint64_t mod = DRM_FORMAT_MOD_INVALID;
++      AHardwareBuffer *ahb = banner_sys_alloc(chain, req, &stride, &mod);
++      if (!ahb)
++         continue;
++      VkAndroidHardwareBufferFormatPropertiesANDROID fmt_props = {
++         .sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_FORMAT_PROPERTIES_ANDROID,
++      };
++      VkAndroidHardwareBufferPropertiesANDROID props = {
++         .sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID,
++         .pNext = &fmt_props,
++      };
++      VkResult r = wsi->GetAndroidHardwareBufferPropertiesANDROID(chain->base.device, ahb, &props);
++      VkImage test = VK_NULL_HANDLE;
++      if (r == VK_SUCCESS && fmt_props.format == VK_FORMAT_UNDEFINED)
++         r = VK_ERROR_FORMAT_NOT_SUPPORTED; /* an external format: not a swapchain image */
++      if (r == VK_SUCCESS)
++         r = wsi->CreateImage(chain->base.device, &info->create, &chain->base.alloc, &test);
++      if (r != VK_SUCCESS) {
++         banner_nw.release(ahb);
++         mesa_logw("banner-ahb: the driver refused a %s gralloc buffer for a %ux%u swapchain (%d)%s",
++                   banner_ahb_req_name[req], chain->extent.width, chain->extent.height, r,
++                   i + 1 < n ? ": trying the next request" : "");
++         continue;
++      }
++      wsi->DestroyImage(chain->base.device, test, &chain->base.alloc);
++      chain->banner.mode = true;
++      chain->banner.req = req;
++      chain->banner.stride = stride;
++      chain->banner.modifier = mod;
++      chain->banner.probe = ahb;
++      info->create_mem = banner_sys_create_mem;
++      mesa_logi("banner-ahb: %ux%u swapchain (%u images) on gralloc buffers imported as AHardwareBuffers "
++                "(driver without DRM format modifiers): %s, stride %u px, format %u", chain->extent.width,
++                chain->extent.height, chain->base.image_count,
++                mod == BANNER_MOD_QCOM_COMPRESSED ? "UBWC (QCOM_COMPRESSED)"
++                : mod == DRM_FORMAT_MOD_LINEAR ? "linear" : "layout unread (gralloc's own)",
++                stride, chain->banner.ahb_format);
++      return;
++   }
++   info->ext_mem.handleTypes = saved_handles;
++   mesa_logw("banner-ahb: %ux%u swapchain on standard buffers: no gralloc buffer the driver takes "
++             "(the compositor may not be able to show it)", chain->extent.width, chain->extent.height);
++}
++
+ /* Decide, once per swapchain, whether its images come from gralloc and with which request (the
+  * order is at the top of banner_ahb_wsi.py). Each request allocates a probe buffer (kept for the
+  * first image) to learn gralloc's stride and layout, and test-creates a VkImage with that explicit
+@@ -724,10 +959,14 @@ banner_ahb_setup_chain(struct wsi_wl_swapchain *chain)
+     * loop because its `mode` stayed false while the compositor's mode is on. */
+    chain->banner.mode = false;
+    chain->banner.want = banner_ahb_want(display);
++   if (!wsi->supports_modifiers) {
++      banner_sys_setup_chain(chain);
++      return;
++   }
+    if (!chain->banner.want)
+       return;
+    if (chain->buffer_type != WSI_WL_BUFFER_NATIVE || chain->base.blit.type != WSI_SWAPCHAIN_NO_BLIT ||
+-       info->explicit_sync || !wsi->supports_modifiers)
++       info->explicit_sync)
+       return;
+    chain->banner.ahb_format = banner_ahb_format_for(chain->vk_format);
+    if (!chain->banner.ahb_format) {
