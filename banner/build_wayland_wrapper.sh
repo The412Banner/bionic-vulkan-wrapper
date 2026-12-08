@@ -393,6 +393,20 @@ apply_ahb(){
 	python3 "$repo/banner/ahb/banner_ahb_client_fence.py" "$mesa" || die "banner_ahb_client_fence.py did not apply"
 }
 
+apply_hdr(){
+	# Wayland HDR for the pipetto-ahb tree: upstream Mesa's Wayland colour management (wp_color_manager_v1,
+	# 789507c9) and VK_EXT_hdr_metadata on Wayland (4b663d56) with their follow-up fixes (dc90e33a, c2570055,
+	# cb7726bb, 0c1f2b90, 033ce1ba, 490f05f8), ported onto this tree after the banner patches; the wrapper
+	# offers VK_EXT_hdr_metadata itself (served by the WSI). The diff's context is the banner-patched tree,
+	# so it only applies after apply_ahb. BANNER_NO_HDR_PATCH=1 builds without it.
+	if [ "${BANNER_NO_HDR_PATCH:-0}" = 1 ] || [ "${WITH_AHB:-0}" != 1 ] || [ "$SOURCE" != pipetto ]; then
+		log "wayland HDR patch: skipped (needs the pipetto-ahb tree)"; return 0
+	fi
+	log "applying banner/hdr/banner_wayland_hdr.patch (Wayland colour management + VK_EXT_hdr_metadata)"
+	git -C "$mesa" apply --whitespace=nowarn "$repo/banner/hdr/banner_wayland_hdr.patch" || die "banner_wayland_hdr.patch did not apply"
+	HDR_APPLIED=1
+}
+
 configure_build(){
 	cd "$mesa"
 	command -v glslangValidator >/dev/null || die "glslangValidator missing"
@@ -590,6 +604,11 @@ package_check(){
 		grep -q "fence needs" "$so" || fail "client render fences: version-3 gate line missing"
 		log "client render fences (banner_ahb_v1 v3 fence request): in"
 	fi
+	if [ "${HDR_APPLIED:-0}" = 1 ]; then
+		grep -q "wp_color_manager_v1" "$so" || fail "wp_color_manager_v1 missing (Wayland HDR patch not in)"
+		grep -q "wp_image_description_creator_params_v1" "$so" || fail "parametric image descriptions missing (Wayland HDR patch not in)"
+		log "Wayland HDR (wp_color_manager_v1 + VK_EXT_hdr_metadata): in"
+	fi
 	echo "$dyn" > "$out/dynamic.txt"
 	grep -E ' UND ' <<< "$syms" | awk '{print $NF}' | sort > "$out/undefined.txt"
 
@@ -612,6 +631,7 @@ prepare
 if [ "$SOURCE" = pipetto ]; then
 	fetch_pipetto
 	apply_ahb
+	apply_hdr
 else
 	build_spirv_tools
 	build_adrenotools
