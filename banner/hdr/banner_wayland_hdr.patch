@@ -69,7 +69,7 @@ index 067295e..921aee7 100644
  
  bool
 diff --git a/src/vulkan/wsi/wsi_common_wayland.c b/src/vulkan/wsi/wsi_common_wayland.c
-index ccc50ef..cae641a 100644
+index ccc50ef..0c349d7 100644
 --- a/src/vulkan/wsi/wsi_common_wayland.c
 +++ b/src/vulkan/wsi/wsi_common_wayland.c
 @@ -47,6 +47,7 @@
@@ -145,7 +145,7 @@ index ccc50ef..cae641a 100644
     struct wsi_wl_image images[0];
  };
  VK_DEFINE_NONDISP_HANDLE_CASTS(wsi_wl_swapchain, base.base, VkSwapchainKHR,
-@@ -1700,6 +1730,456 @@ static const struct wl_shm_listener shm_listener = {
+@@ -1700,6 +1730,485 @@ static const struct wl_shm_listener shm_listener = {
     .format = shm_handle_format
  };
  
@@ -166,6 +166,7 @@ index ccc50ef..cae641a 100644
 +   enum wp_color_manager_v1_primaries primaries;
 +   enum wp_color_manager_v1_transfer_function tf;
 +   bool should_use_hdr_metadata;
++   bool needs_extended_range;
 +};
 +struct Colorspace colorspace_mapping[] = {
 +   {
@@ -173,48 +174,56 @@ index ccc50ef..cae641a 100644
 +      .primaries = WP_COLOR_MANAGER_V1_PRIMARIES_SRGB,
 +      .tf = WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_SRGB,
 +      .should_use_hdr_metadata = false,
++      .needs_extended_range = false,
 +   },
 +   {
 +      .colorspace = VK_COLOR_SPACE_DISPLAY_P3_NONLINEAR_EXT,
 +      .primaries = WP_COLOR_MANAGER_V1_PRIMARIES_DISPLAY_P3,
 +      .tf = WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_SRGB,
 +      .should_use_hdr_metadata = false,
++      .needs_extended_range = false,
 +   },
 +   {
 +      .colorspace = VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT,
 +      .primaries = WP_COLOR_MANAGER_V1_PRIMARIES_SRGB,
 +      .tf = WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_EXT_LINEAR,
 +      .should_use_hdr_metadata = true,
++      .needs_extended_range = true,
 +   },
 +   {
 +      .colorspace = VK_COLOR_SPACE_DISPLAY_P3_LINEAR_EXT,
 +      .primaries = WP_COLOR_MANAGER_V1_PRIMARIES_DISPLAY_P3,
 +      .tf = WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_EXT_LINEAR,
 +      .should_use_hdr_metadata = false,
++      .needs_extended_range = false,
 +   },
 +   {
 +      .colorspace = VK_COLOR_SPACE_BT709_LINEAR_EXT,
 +      .primaries = WP_COLOR_MANAGER_V1_PRIMARIES_SRGB,
 +      .tf = WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_EXT_LINEAR,
 +      .should_use_hdr_metadata = false,
++      .needs_extended_range = false,
 +   },
 +   {
 +      .colorspace = VK_COLOR_SPACE_BT709_NONLINEAR_EXT,
 +      .primaries = WP_COLOR_MANAGER_V1_PRIMARIES_SRGB,
 +      .tf = WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_BT1886,
 +      .should_use_hdr_metadata = false,
++      .needs_extended_range = false,
 +   },
 +   {
 +      .colorspace = VK_COLOR_SPACE_BT2020_LINEAR_EXT,
 +      .primaries = WP_COLOR_MANAGER_V1_PRIMARIES_BT2020,
 +      .tf = WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_EXT_LINEAR,
 +      .should_use_hdr_metadata = false,
++      .needs_extended_range = false,
 +   },
 +   {
 +      .colorspace = VK_COLOR_SPACE_HDR10_ST2084_EXT,
 +      .primaries = WP_COLOR_MANAGER_V1_PRIMARIES_BT2020,
 +      .tf = WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_ST2084_PQ,
 +      .should_use_hdr_metadata = true,
++      .needs_extended_range = false,
 +   },
 +   /* VK_COLOR_SPACE_DOLBYVISION_EXT is left out because it's deprecated */
 +   {
@@ -222,12 +231,14 @@ index ccc50ef..cae641a 100644
 +      .primaries = WP_COLOR_MANAGER_V1_PRIMARIES_BT2020,
 +      .tf = WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_HLG,
 +      .should_use_hdr_metadata = true,
++      .needs_extended_range = false,
 +   },
 +   {
 +      .colorspace = VK_COLOR_SPACE_ADOBERGB_LINEAR_EXT,
 +      .primaries = WP_COLOR_MANAGER_V1_PRIMARIES_ADOBE_RGB,
 +      .tf = WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_EXT_LINEAR,
 +      .should_use_hdr_metadata = false,
++      .needs_extended_range = false,
 +   },
 +   /* VK_COLOR_SPACE_ADOBERGB_NONLINEAR_EXT is left out because there's no
 +    * exactly matching transfer function in the Wayland protocol */
@@ -273,6 +284,9 @@ index ccc50ef..cae641a 100644
 +      if (!vector_contains(primaries, colorspace_mapping[i].primaries))
 +         continue;
 +      if (!vector_contains(tfs, colorspace_mapping[i].tf))
++         continue;
++      if (!display->color_features.extended_target_volume &&
++          colorspace_mapping[i].needs_extended_range)
 +         continue;
 +      VkColorSpaceKHR *new_cs = u_vector_add(&display->colorspaces);
 +      if (!new_cs)
@@ -375,8 +389,14 @@ index ccc50ef..cae641a 100644
 +};
 +
 +static bool
-+needs_color_surface(VkColorSpaceKHR colorspace)
++needs_color_surface(struct wsi_wl_display *display, VkColorSpaceKHR colorspace)
 +{
++   if (colorspace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
++      /* we want to use a color surface to set sRGB if possible, but
++       * only if the compositor actually supports sRGB */
++      return vector_contains(&display->color_primaries, WP_COLOR_MANAGER_V1_PRIMARIES_SRGB)
++          && vector_contains(&display->color_transfer_funcs, WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_SRGB);
++   }
 +   return colorspace != VK_COLOR_SPACE_PASS_THROUGH_EXT;
 +}
 +
@@ -473,9 +493,9 @@ index ccc50ef..cae641a 100644
 +   }
 +
 +   bool new_color_surface = !surface->color.color_surface;
-+   bool needs_color_surface_new = needs_color_surface(chain->color.colorspace);
++   bool needs_color_surface_new = needs_color_surface(display, chain->color.colorspace);
 +   bool needs_color_surface_old = surface->color.color_surface &&
-+      needs_color_surface(surface->color.colorspace);
++      needs_color_surface(display, surface->color.colorspace);
 +   if (!needs_color_surface_old && needs_color_surface_new) {
 +      wsi_wl_surface_add_color_refcount(surface);
 +   } else if (needs_color_surface_old && !needs_color_surface_new) {
@@ -536,7 +556,7 @@ index ccc50ef..cae641a 100644
 +
 +   wp_image_description_creator_params_v1_set_primaries_named(creator, primaries);
 +   wp_image_description_creator_params_v1_set_tf_named(creator, tf);
-+   if (should_use_hdr_metadata && display->color_features.extended_target_volume) {
++   if (should_use_hdr_metadata) {
 +      wp_image_description_creator_params_v1_set_max_cll(creator, wayland_hdr_metadata.max_cll);
 +      wp_image_description_creator_params_v1_set_max_fall(creator, wayland_hdr_metadata.max_fall);
 +      if (display->color_features.mastering_display_primaries) {
@@ -579,8 +599,17 @@ index ccc50ef..cae641a 100644
 +      if (ret < 0)
 +         return VK_ERROR_OUT_OF_DATE_KHR;
 +   }
-+   if (status == failed)
-+      return VK_ERROR_SURFACE_LOST_KHR;
++   if (status == failed) {
++      wp_image_description_v1_destroy(image_desc);
++      if (!display->color_features.extended_target_volume && should_use_hdr_metadata) {
++         /* VK_EXT_hdr_metadata doesn't specify if or how the metadata is used,
++          * so it's fine to try again without it. */
++         chain->color.has_hdr_metadata = false;
++         return wsi_wl_swapchain_update_colorspace(chain);
++      } else {
++         return VK_ERROR_SURFACE_LOST_KHR;
++      }
++   }
 +
 +   wp_color_management_surface_v1_set_image_description(chain->wsi_wl_surface->color.color_surface,
 +                                                        image_desc,
@@ -602,7 +631,7 @@ index ccc50ef..cae641a 100644
  static void
  presentation_handle_clock_id(void* data, struct wp_presentation *wp_presentation, uint32_t clk_id)
  {
-@@ -1767,6 +2247,17 @@ registry_handle_global(void *data, struct wl_registry *registry,
+@@ -1767,6 +2276,17 @@ registry_handle_global(void *data, struct wl_registry *registry,
        display->commit_timing_manager =
           wl_registry_bind(registry, name, &wp_commit_timing_manager_v1_interface, 1);
     }
@@ -620,7 +649,7 @@ index ccc50ef..cae641a 100644
  }
  
  static void
-@@ -1786,6 +2277,10 @@ wsi_wl_display_finish(struct wsi_wl_display *display)
+@@ -1786,6 +2306,10 @@ wsi_wl_display_finish(struct wsi_wl_display *display)
     u_vector_foreach(f, &display->formats)
        u_vector_finish(&f->modifiers);
     u_vector_finish(&display->formats);
@@ -631,7 +660,7 @@ index ccc50ef..cae641a 100644
     if (display->wl_shm)
        wl_shm_destroy(display->wl_shm);
     if (display->wl_syncobj)
-@@ -1802,6 +2297,8 @@ wsi_wl_display_finish(struct wsi_wl_display *display)
+@@ -1802,6 +2326,8 @@ wsi_wl_display_finish(struct wsi_wl_display *display)
        wp_commit_timing_manager_v1_destroy(display->commit_timing_manager);
     if (display->tearing_control_manager)
        wp_tearing_control_manager_v1_destroy(display->tearing_control_manager);
@@ -640,7 +669,7 @@ index ccc50ef..cae641a 100644
     if (display->wl_display_wrapper)
        wl_proxy_wrapper_destroy(display->wl_display_wrapper);
     if (display->queue)
-@@ -1893,9 +2390,14 @@ wsi_wl_display_init(struct wsi_wayland *wsi_wl,
+@@ -1893,9 +2419,14 @@ wsi_wl_display_init(struct wsi_wayland *wsi_wl,
           }
     }
  
@@ -656,7 +685,7 @@ index ccc50ef..cae641a 100644
     if (wsi_wl->wsi->force_bgra8_unorm_first) {
        /* Find BGRA8_UNORM in the list and swap it to the first position if we
         * can find it.  Some apps get confused if SRGB is first in the list.
-@@ -2185,6 +2687,8 @@ wsi_wl_surface_get_formats(VkIcdSurfaceBase *icd_surface,
+@@ -2185,6 +2716,8 @@ wsi_wl_surface_get_formats(VkIcdSurfaceBase *icd_surface,
                             VkSurfaceFormatKHR* pSurfaceFormats)
  {
     VkIcdSurfaceWayland *surface = (VkIcdSurfaceWayland *)icd_surface;
@@ -665,7 +694,7 @@ index ccc50ef..cae641a 100644
     struct wsi_wayland *wsi =
        (struct wsi_wayland *)wsi_device->wsi[VK_ICD_WSI_PLATFORM_WAYLAND];
  
-@@ -2196,6 +2700,8 @@ wsi_wl_surface_get_formats(VkIcdSurfaceBase *icd_surface,
+@@ -2196,6 +2729,8 @@ wsi_wl_surface_get_formats(VkIcdSurfaceBase *icd_surface,
     VK_OUTARRAY_MAKE_TYPED(VkSurfaceFormatKHR, out,
                            pSurfaceFormats, pSurfaceFormatCount);
  
@@ -674,7 +703,7 @@ index ccc50ef..cae641a 100644
     struct wsi_wl_format *disp_fmt;
     for (int banner_pass = 0; banner_pass < 2; banner_pass++) {
     u_vector_foreach(disp_fmt, &display.formats) {
-@@ -2212,10 +2718,11 @@ wsi_wl_surface_get_formats(VkIcdSurfaceBase *icd_surface,
+@@ -2212,10 +2747,11 @@ wsi_wl_surface_get_formats(VkIcdSurfaceBase *icd_surface,
  
        vk_outarray_append_typed(VkSurfaceFormatKHR, &out, out_fmt) {
           out_fmt->format = disp_fmt->vk_format;
@@ -687,7 +716,7 @@ index ccc50ef..cae641a 100644
  
     wsi_wl_display_finish(&display);
  
-@@ -2230,6 +2737,8 @@ wsi_wl_surface_get_formats2(VkIcdSurfaceBase *icd_surface,
+@@ -2230,6 +2766,8 @@ wsi_wl_surface_get_formats2(VkIcdSurfaceBase *icd_surface,
                              VkSurfaceFormat2KHR* pSurfaceFormats)
  {
     VkIcdSurfaceWayland *surface = (VkIcdSurfaceWayland *)icd_surface;
@@ -696,7 +725,7 @@ index ccc50ef..cae641a 100644
     struct wsi_wayland *wsi =
        (struct wsi_wayland *)wsi_device->wsi[VK_ICD_WSI_PLATFORM_WAYLAND];
  
-@@ -2241,6 +2750,8 @@ wsi_wl_surface_get_formats2(VkIcdSurfaceBase *icd_surface,
+@@ -2241,6 +2779,8 @@ wsi_wl_surface_get_formats2(VkIcdSurfaceBase *icd_surface,
     VK_OUTARRAY_MAKE_TYPED(VkSurfaceFormat2KHR, out,
                            pSurfaceFormats, pSurfaceFormatCount);
  
@@ -705,7 +734,7 @@ index ccc50ef..cae641a 100644
     struct wsi_wl_format *disp_fmt;
     for (int banner_pass = 0; banner_pass < 2; banner_pass++) {
     u_vector_foreach(disp_fmt, &display.formats) {
-@@ -2257,10 +2768,11 @@ wsi_wl_surface_get_formats2(VkIcdSurfaceBase *icd_surface,
+@@ -2257,10 +2797,11 @@ wsi_wl_surface_get_formats2(VkIcdSurfaceBase *icd_surface,
  
        vk_outarray_append_typed(VkSurfaceFormat2KHR, &out, out_fmt) {
           out_fmt->surfaceFormat.format = disp_fmt->vk_format;
@@ -718,7 +747,7 @@ index ccc50ef..cae641a 100644
  
     wsi_wl_display_finish(&display);
  
-@@ -2354,6 +2866,9 @@ wsi_wl_surface_destroy(VkIcdSurfaceBase *icd_surface, VkInstance _instance,
+@@ -2354,6 +2895,9 @@ wsi_wl_surface_destroy(VkIcdSurfaceBase *icd_surface, VkInstance _instance,
        dmabuf_feedback_fini(&wsi_wl_surface->pending_dmabuf_feedback);
     }
  
@@ -728,7 +757,7 @@ index ccc50ef..cae641a 100644
     if (wsi_wl_surface->surface)
        wl_proxy_wrapper_destroy(wsi_wl_surface->surface);
  
-@@ -2676,6 +3191,9 @@ wsi_CreateWaylandSurfaceKHR(VkInstance _instance,
+@@ -2676,6 +3220,9 @@ wsi_CreateWaylandSurfaceKHR(VkInstance _instance,
     surface->display = pCreateInfo->display;
     surface->surface = pCreateInfo->surface;
  
@@ -738,7 +767,7 @@ index ccc50ef..cae641a 100644
     *pSurface = VkIcdSurfaceBase_to_handle(&surface->base);
  
     return VK_SUCCESS;
-@@ -3308,6 +3826,10 @@ wsi_wl_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
+@@ -3308,6 +3855,10 @@ wsi_wl_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
               image->base.row_pitches[0] * chain->extent.height);
     }
  
@@ -749,17 +778,18 @@ index ccc50ef..cae641a 100644
     /* For EXT_swapchain_maintenance1. We might have transitioned from FIFO to MAILBOX.
      * In this case we need to let the FIFO request complete, before presenting MAILBOX. */
     while (!chain->legacy_fifo_ready) {
-@@ -3668,6 +4190,9 @@ wsi_wl_swapchain_chain_free(struct wsi_wl_swapchain *chain,
+@@ -3668,6 +4219,10 @@ wsi_wl_swapchain_chain_free(struct wsi_wl_swapchain *chain,
        wl_callback_destroy(chain->frame);
     if (chain->tearing_control)
        wp_tearing_control_v1_destroy(chain->tearing_control);
-+   if (needs_color_surface(chain->color.colorspace) && wsi_wl_surface->color.color_surface) {
++   if (needs_color_surface(wsi_wl_surface->display, chain->color.colorspace) &&
++       wsi_wl_surface->color.color_surface) {
 +      wsi_wl_surface_remove_color_refcount(wsi_wl_surface);
 +   }
  
     /* Only unregister if we are the non-retired swapchain, or
      * we are a retired swapchain and memory allocation failed,
-@@ -3838,6 +4363,8 @@ wsi_wl_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+@@ -3838,6 +4393,8 @@ wsi_wl_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
                                                            WP_TEARING_CONTROL_V1_PRESENTATION_HINT_ASYNC);
     }
  
@@ -768,7 +798,7 @@ index ccc50ef..cae641a 100644
     enum wsi_wl_buffer_type buffer_type;
     struct wsi_base_image_params *image_params = NULL;
     struct wsi_cpu_image_params cpu_image_params;
-@@ -3910,6 +4437,7 @@ wsi_wl_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+@@ -3910,6 +4467,7 @@ wsi_wl_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
     chain->base.wait_for_present = wsi_wl_swapchain_wait_for_present;
     chain->base.present_mode = present_mode;
     chain->base.image_count = num_images;

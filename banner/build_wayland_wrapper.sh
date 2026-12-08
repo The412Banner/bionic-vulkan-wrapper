@@ -395,8 +395,8 @@ apply_ahb(){
 
 apply_hdr(){
 	# Wayland HDR for the pipetto-ahb tree: upstream Mesa's Wayland colour management (wp_color_manager_v1,
-	# 789507c9) and VK_EXT_hdr_metadata on Wayland (4b663d56) with their follow-up fixes (dc90e33a, c2570055,
-	# cb7726bb, 0c1f2b90, 033ce1ba, 490f05f8), ported onto this tree after the banner patches; the wrapper
+	# 789507c9) and VK_EXT_hdr_metadata on Wayland (4b663d56) with their follow-up fixes (14339554, 779c8d16,
+	# dc90e33a, c2570055, cb7726bb, 0c1f2b90, 033ce1ba, 892cf427, 490f05f8), ported onto this tree after the banner patches; the wrapper
 	# offers VK_EXT_hdr_metadata itself (served by the WSI). The diff's context is the banner-patched tree,
 	# so it only applies after apply_ahb. BANNER_NO_HDR_PATCH=1 builds without it.
 	if [ "${BANNER_NO_HDR_PATCH:-0}" = 1 ] || [ "${WITH_AHB:-0}" != 1 ] || [ "$SOURCE" != pipetto ]; then
